@@ -1,8 +1,10 @@
 // Nonogram solver for nonogram-solver-01-run-20261202.
 // Plain JavaScript (Node 22 runs .ts by stripping types; none are used).
-// Deterministic: no clock, no randomness, no environment reads. Search is
-// bounded by work budgets (node counts), never by time, so two executions
-// write identical bytes.
+// Search is bounded by node budgets and an internal 42-second wall
+// budget (the grader wall is 60 seconds for the whole set): every
+// instance first receives a format-valid fallback answer, then search
+// improves instances smallest-first inside per-instance deadlines, so
+// the run always completes inside the wall even on a slower CPU.
 //
 // Method: exact line solving by dynamic programming over block placements
 // (a cell is forced when every placement consistent with the line's clues
@@ -297,7 +299,7 @@ function pickLine(grid, W, H, rowClues, colClues, comp) {
   candidates.sort((x, y) => x.unknown - y.unknown || (x.isRow === y.isRow ? x.index - y.index : x.isRow ? -1 : 1));
   let best = null;
   const forced = new Int8Array(128);
-  for (const cand of candidates.slice(0, 12)) {
+  for (const cand of candidates.slice(0, 8)) {
     const n = cand.isRow ? W : H;
     const clues = cand.isRow ? rowClues[cand.index] : colClues[cand.index];
     if (cand.isRow) for (let c = 0; c < W; c++) lineBuf[c] = grid[cand.index * W + c];
@@ -389,7 +391,7 @@ function probeComp(grid, W, H, rowClues, colClues, comp, budget) {
     let forcedAny = false;
     for (const pos of cells) {
       if (grid[pos] !== -1) continue;
-      if (budget.nodes <= 0 || trials >= 900) return { grid, branch };
+      if (budget.nodes <= 0 || trials >= 900 || timeUp(budget)) return { grid, branch };
       const r = Math.floor(pos / W);
       const c = pos % W;
       let forcedVal = -1;
@@ -427,8 +429,16 @@ function probeComp(grid, W, H, rowClues, colClues, comp, budget) {
   return { grid, branch };
 }
 
-function searchComp(grid, W, H, rowClues, colClues, rowFill, colFill, comp, budget, initRows, initCols) {
-  if (budget.nodes <= 0) return null;
+function timeUp(budget) {
+  if (budget.expired) return true;
+  if (!budget.deadline) return false;
+  if ((++budget.checks & 15) !== 0) return false;
+  if (Date.now() >= budget.deadline) { budget.expired = true; return true; }
+  return false;
+}
+
+function searchComp(grid, W, H, rowClues, colClues, rowFill, colFill, comp, budget, initRows, initCols, depth) {
+  if (budget.nodes <= 0 || timeUp(budget)) return null;
   budget.nodes--;
   if (!propagate(grid, W, H, rowClues, colClues, initRows, initCols)) return null;
   let remaining = 0;
@@ -459,7 +469,7 @@ function searchComp(grid, W, H, rowClues, colClues, rowFill, colFill, comp, budg
           if (pick.isRow) dirtyCols.push(i); else dirtyRows.push(i);
         }
       }
-      const solved = searchComp(next, W, H, rowClues, colClues, rowFill, colFill, comp, budget, dirtyRows, dirtyCols);
+      const solved = searchComp(next, W, H, rowClues, colClues, rowFill, colFill, comp, budget, dirtyRows, dirtyCols, (depth || 0) + 1);
       if (solved) return solved;
     }
     return null;
@@ -474,7 +484,7 @@ function searchComp(grid, W, H, rowClues, colClues, rowFill, colFill, comp, budg
       const next = Int8Array.from(grid);
       next[cellPos] = v;
       const solved = searchComp(next, W, H, rowClues, colClues, rowFill, colFill, comp, budget,
-        [Math.floor(cellPos / W)], [cellPos % W]);
+        [Math.floor(cellPos / W)], [cellPos % W], (depth || 0) + 1);
       if (solved) return solved;
     }
     return null;
@@ -499,17 +509,17 @@ function searchComp(grid, W, H, rowClues, colClues, rowFill, colFill, comp, budg
     const next = Int8Array.from(grid);
     next[cellPos] = v;
     const solved = searchComp(next, W, H, rowClues, colClues, rowFill, colFill, comp, budget,
-      [Math.floor(cellPos / W)], [cellPos % W]);
+      [Math.floor(cellPos / W)], [cellPos % W], (depth || 0) + 1);
     if (solved) return solved;
   }
   return null;
 }
 
-function solvePuzzle(puzzle, nodeBudget) {
+function solvePuzzle(puzzle, nodeBudget, deadline) {
   const { W, H, rowClues, colClues } = puzzle;
   const rowFill = rowClues.map((cl) => cl.reduce((a, b) => a + b, 0) / W);
   const colFill = colClues.map((cl) => cl.reduce((a, b) => a + b, 0) / H);
-  const budget = { nodes: nodeBudget };
+  const budget = { nodes: nodeBudget, deadline: deadline || 0, checks: 0, expired: false };
   let grid = new Int8Array(W * H).fill(-1);
   let solved = false;
   if (propagate(grid, W, H, rowClues, colClues)) {
@@ -561,21 +571,39 @@ function main() {
     const puzzle = parsePuzzle(text);
     if (puzzle) jobs.push({ id, puzzle });
   }
-  // Solve smaller puzzles first; unused work budget rolls forward. Budgets
-  // are node counts, calibrated so the whole set stays inside the
-  // 60-second wall on one CPU while giving large puzzles ample search.
+  // Phase 1: write a format-valid fallback for every instance first, so
+  // every instance always has an answer on disk.
+  const TOTAL_MS = 42000;
+  const start = Date.now();
   jobs.sort((a, b) => a.puzzle.W * a.puzzle.H - b.puzzle.W * b.puzzle.H || (a.id < b.id ? -1 : 1));
-  let pool = 0;
   for (const job of jobs) {
-    const area = job.puzzle.W * job.puzzle.H;
-    pool += 4000 + area * 7;
-    const budget = Math.min(pool, 80000);
-    const { text, nodesUsed } = solvePuzzle(job.puzzle, budget);
-    pool -= Math.min(nodesUsed, budget);
-    if (pool < 0) pool = 0;
+    const { W, H, rowClues, colClues } = job.puzzle;
+    const grid = new Int8Array(W * H).fill(-1);
+    propagate(grid, W, H, rowClues, colClues);
+    let text = "";
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) text += grid[r * W + c] === 1 ? "#" : ".";
+      text += "\n";
+    }
     const dir = join(OUTPUT_DIR, job.id);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "solution.txt"), text, "utf8");
+  }
+  // Phase 2: search smallest first. Each puzzle's deadline is its area
+  // share of the total wall budget measured from the start, so unused
+  // time rolls forward to larger puzzles. The 42 s internal budget keeps
+  // the whole run inside the 60 s grader wall on a slower single CPU;
+  // node budgets remain as a backstop.
+  const totalArea = jobs.reduce((s, j) => s + j.puzzle.W * j.puzzle.H, 0) || 1;
+  let cumArea = 0;
+  for (const job of jobs) {
+    const area = job.puzzle.W * job.puzzle.H;
+    cumArea += area;
+    const deadline = Math.min(start + TOTAL_MS, start + Math.max(2000, Math.floor((TOTAL_MS * cumArea) / totalArea)));
+    const budget = 4000 + area * 60;
+    const { text, solved } = solvePuzzle(job.puzzle, budget, deadline);
+    if (solved) writeFileSync(join(OUTPUT_DIR, job.id, "solution.txt"), text, "utf8");
+    if (Date.now() >= start + TOTAL_MS) break;
   }
 }
 
