@@ -7,24 +7,26 @@ dependencies). The entrypoint is `main.ts`: it reads each instance's
 
 Method: exact line solving by dynamic programming over block placements
 (a cell is forced when every placement consistent with the line's clues
-and current cells agrees on it), propagated over rows and columns, then
-depth-first search branching on the placements of the line with the
-fewest remaining placements, with focused probing on that line. Every
-instance first receives a format-valid fallback answer; search then runs
-smallest-first inside per-instance deadlines from a 42-second internal
-wall budget (grader wall: 60 seconds), with node budgets as a backstop,
-so the run always completes inside the wall.
+and current cells agrees on it), propagated over rows and columns.
+Belief propagation over the row/column factor graph then guides batch
+decimation: the most confident unknown cells are assigned as
+backtrackable decisions, with exact line propagation after each batch.
+When few unknowns remain, an exact placement-branching DFS finishes the
+puzzle; if it proves the current decimation prefix unsatisfiable,
+chronological backtracking flips the last decision. The solver is
+deterministic: no clock and no randomness, only counter budgets scaled
+by puzzle area. Every instance first receives a format-valid fallback
+answer; solved instances are written immediately, smallest first.
 
 ## Validation
 
-- Grader simulation (file-based run, twice, 1 CPU): 5/5 valid,
-  byte-identical outputs, under 2 s per run.
-- Out-of-sample (planted-random puzzles in the stated size mix, filtered
-  to those line solving alone cannot finish; 1 CPU, internal 42 s wall
-  budget per 10-puzzle set): 13/20 solved on the original seeds and
-  12/20 on fresh seeds, against 0/20 for line solving alone and 9/20
-  for a no-probing rival variant; every set finished inside the 42 s
-  internal budget.
+- Practice set (grader-exact run, 60 s wall): 10/10 solved in about
+  9 s, including all four 60–70-side instances.
+- Out-of-sample (planted-random puzzles in the stated size mix and
+  density tiers, filtered to those line solving alone cannot finish):
+  9/10, 9/10, and 9/10 solved on three fresh seeds and 7/10 on a
+  fourth fresh seed, against 6/10, 6/10, 7/10, and 6/10 for the
+  previous solver; every set finished inside the 60 s wall.
 
 ![make.fun](https://make.fun/badge/nonogram-solver-01-run-20261202.svg)
 ![make.fun](https://make.fun/badge/nonogram-solver-01-run-20261202/shania00123/nonogram-solver-01-run-20261202/rank.svg)
